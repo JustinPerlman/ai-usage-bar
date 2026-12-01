@@ -32,13 +32,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard askClaude || askCodex else { return }
         refreshing = true
         Task {
-            if askClaude { claude.record(await attempt { try await fetchClaudeUsage() }, now: Date()) }
-            if askCodex { codex.record(await attempt { try await fetchCodexUsage() }, now: Date()) }
+            if askClaude { record(&claude, "Claude", await attempt { try await fetchClaudeUsage() }) }
+            if askCodex { record(&codex, "Codex", await attempt { try await fetchCodexUsage() }) }
             loaded = true
             lastRefresh = Date()
             refreshing = false
             render()
         }
+    }
+
+    // Failures, and the first success after them, go to stderr, which the
+    // LaunchAgent writes to build/stderr.log.
+    private func record<Usage>(_ feed: inout Feed<Usage>, _ service: String, _ result: Result<Usage, Error>) {
+        let now = Date()
+        switch result {
+        case .failure(let error): logLine(failureLogLine(service: service, error: error, at: now))
+        case .success where feed.error != nil:
+            logLine("\(ISO8601DateFormatter().string(from: now)) \(service): recovered")
+        case .success: break
+        }
+        feed.record(result, now: now)
+    }
+
+    private func logLine(_ line: String) {
+        FileHandle.standardError.write(Data((line + "\n").utf8))
     }
 
     private func render() {
@@ -110,7 +127,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let usage = feed.usage {
             lines(usage).forEach { addInfo(menu, $0) }
             if feed.isStale, let usageAt = feed.usageAt {
-                var note = "Stale since \(formatReset(usageAt, now: now)), rate limited"
+                var note = "Stale since \(formatReset(usageAt, now: now))"
+                if let error = feed.error { note += ", \(error.localizedDescription)" }
                 if let retryAt = feed.retryAt { note += "; retrying after \(formatReset(retryAt, now: now))" }
                 addInfo(menu, note)
             }

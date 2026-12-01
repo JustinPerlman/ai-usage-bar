@@ -126,16 +126,46 @@ func parseRetryAfter(_ header: String?, now: Date) -> TimeInterval? {
     return max(0, date.timeIntervalSince(now))
 }
 
-// Without Retry-After, wait 5, 10, 20, then 30 minutes. A server-supplied
+// Without Retry-After, wait 5 minutes, then 10 for every later 429 in a row.
+// Longer waits left the bar showing nothing for half an hour at a time while
+// the endpoint was usually answering again within minutes. A server-supplied
 // delay wins but is capped at an hour so a bogus header cannot stall the app.
 func rateLimitDelay(strikes: Int, retryAfter: TimeInterval?) -> TimeInterval {
     if let retryAfter { return min(retryAfter, 3_600) }
-    let doublings = Double(min(max(strikes, 1), 4) - 1)
-    return min(300 * pow(2, doublings), 1_800)
+    return strikes <= 1 ? 300 : 600
 }
 
-// One service's display state. A 429 keeps the last good reading on screen
-// and schedules the next automatic attempt; any other failure clears it.
+extension UsageError {
+    // Failures that mean the reading itself is wrong or unreachable for good:
+    // signed out, token rejected, or a response this app cannot read.
+    var discardsReading: Bool {
+        switch self {
+        case .credentialsUnavailable, .unauthorized, .missingField, .invalidField: return true
+        case .http, .rateLimited: return false
+        }
+    }
+}
+
+// Whether a failure should clear the last good reading. Network errors (common
+// right after the Mac wakes), server errors and 429s keep it on screen as stale.
+func discardsReading(_ error: Error) -> Bool {
+    if let usage = error as? UsageError { return usage.discardsReading }
+    return error is DecodingError
+}
+
+// One line for build/stderr.log. Never includes tokens or response bodies.
+func failureLogLine(service: String, error: Error, at date: Date) -> String {
+    let formatter = ISO8601DateFormatter()
+    formatter.timeZone = .current
+    var line = "\(formatter.string(from: date)) \(service): \(error.localizedDescription)"
+    if case UsageError.rateLimited(let retryAfter) = error {
+        line += retryAfter.map { ", Retry-After \(Int($0))s" } ?? ", no Retry-After"
+    }
+    return line
+}
+
+// One service's display state. A transient failure (see discardsReading) keeps
+// the last good reading on screen; a 429 also schedules the next attempt.
 struct Feed<Usage> {
     private(set) var usage: Usage?
     private(set) var usageAt: Date?
@@ -157,7 +187,8 @@ struct Feed<Usage> {
                 strikes += 1
                 retryAt = now.addingTimeInterval(rateLimitDelay(strikes: strikes, retryAfter: retryAfter))
             } else {
-                usage = nil; usageAt = nil; strikes = 0; retryAt = nil
+                strikes = 0; retryAt = nil
+                if discardsReading(failure) { usage = nil; usageAt = nil }
             }
         }
     }
